@@ -1,94 +1,105 @@
-from arbitrage_strategy import *
-import pandas as pd
-from random import randint 
-from pprint import pprint
-from selected_pairs import construct_selected_pairs
-import ccxt
-from time import sleep
-DARK_THEME = True
-DOUBLE_CHARTS = False
-USE_NNLS_REGRESSION = False #experiment with non-negative constraint on coefficient
-SEARCH_TYPE = 'selected' #random pairs shuffle, when there's too much combinations to check them all...
-COUNT_PAST_SIGNALS = False #поиск графиков с сигналами в недавнем прошлом. для поиска новых пар в избранные
-exchange = ccxt.binance()
-exchange.enableRateLimit = True
-print(exchange.timeframes)
-exchange.load_markets(True)
-#print(exchange.symbols)
-scoring_table = pd.DataFrame(columns=['Sec1', 'Sec2', 'Cointegration', 'Std crossed','Std2 crossed', 'Signal Now'])
-active_pairs = []
-for pair in exchange.symbols:
-    if exchange.markets[pair]['active'] == True:
-        active_pairs.append(pair)
-print(active_pairs)
-total_arbitrage_pairs = len(active_pairs) ** 2 - len(active_pairs)
-cur_iter = 0
-if SEARCH_TYPE == 'random':
-    searched = []
-    ind1 = 0
-    ind2 = 0
+import argparse
+import csv
+import sys
+from functools import cache
+from itertools import chain, permutations
+from math import isfinite
+from pathlib import Path
+from random import sample
+from tempfile import NamedTemporaryFile
 
-    while cur_iter < len(active_pairs):
-        while ind1 == ind2 or (ind1, ind2) in searched:
-            ind1 = randint(0,len(active_pairs)-1)
-            ind2 = randint(0,len(active_pairs)-1)
-        sec1 = active_pairs[ind1]
-        sec2 = active_pairs[ind2]
-        searched.append((ind1,ind2))
-        arbitrage_res = test_arbitrage(EXCHANGE=exchange, SEC1 = sec1, SEC2 = sec2, DISPLAY_CHART='signal')
-        arbitrage_test = {}
-        arbitrage_test['Sec1'] = sec1
-        arbitrage_test['Sec2'] = sec2
-        arbitrage_test['Cointegration'] = arbitrage_res['Cointegration']
-        arbitrage_test['Std crossed'] = arbitrage_res['Std crossed']
-        arbitrage_test['Std2 crossed'] = arbitrage_res['Std2 crossed']
-        arbitrage_test['Signal Now'] = arbitrage_res['Signal']
-        df = pd.DataFrame(arbitrage_test, index=[cur_iter])
-        scoring_table.append(df, sort=False)
-        cur_iter += 1
-        pprint(arbitrage_test)
-        print('%s/%s'%(cur_iter,total_arbitrage_pairs))          
-if SEARCH_TYPE == 'all': 
-    for sec1 in active_pairs:
-        for sec2 in active_pairs:
-            if sec1 == sec2:
-                continue
-            arbitrage_res = test_arbitrage(EXCHANGE=exchange, SEC1 = sec1, SEC2 = sec2, DISPLAY_CHART='signal')
-            arbitrage_test = {}
-            arbitrage_test['Sec1'] = sec1
-            arbitrage_test['Sec2'] = sec2
-            arbitrage_test['Cointegration'] = arbitrage_res['Cointegration']
-            arbitrage_test['Std crossed'] = arbitrage_res['Std crossed']
-            arbitrage_test['Std2 crossed'] = arbitrage_res['Std2 crossed']
-            arbitrage_test['Signal Now'] = arbitrage_res['Signal']
-            df = pd.DataFrame(arbitrage_test, index=[cur_iter])
-            scoring_table.append(df, sort=False)
-            cur_iter += 1
-            pprint(arbitrage_test)
-            print('%s/%s'%(cur_iter,total_arbitrage_pairs))
-if SEARCH_TYPE == 'selected':
-    active_pairs = construct_selected_pairs(active_pairs)
-    total_arbitrage_pairs = len(active_pairs) ** 2 - len(active_pairs)
-    for sec1 in active_pairs:
-        for sec2 in active_pairs:
-            if sec1 == sec2:
-                continue
-            try:
-                arbitrage_res = test_arbitrage(EXCHANGE=exchange, SEC1 = sec1, SEC2 = sec2, DISPLAY_CHART='cointegration')
-            except ccxt.base.errors.RequestTimeout:
-                print('Connection time out, retry in 1 minute...')
-                sleep(60)
-                arbitrage_res = test_arbitrage(EXCHANGE=exchange, SEC1 = sec1, SEC2 = sec2, DISPLAY_CHART='cointegration')
-            arbitrage_test = {}
-            arbitrage_test['Sec1'] = sec1
-            arbitrage_test['Sec2'] = sec2
-            arbitrage_test['Cointegration'] = arbitrage_res['Cointegration']
-            arbitrage_test['Std crossed'] = arbitrage_res['Std crossed']
-            arbitrage_test['Std2 crossed'] = arbitrage_res['Std2 crossed']
-            arbitrage_test['Signal Now'] = arbitrage_res['Signal']
-            df = pd.DataFrame(arbitrage_test, index=[cur_iter])
-            scoring_table.append(df, sort=False)
-            cur_iter += 1
-            pprint(arbitrage_test)
-            print('%s/%s'%(cur_iter,total_arbitrage_pairs))        
-scoring_table.to_csv('scoring_table.csv')
+import ccxt
+
+from arbitrage_strategy import DEFAULT_HISTORY_BARS, DEFAULT_SPREAD_MA, DEFAULT_TIMEFRAME, analyze_pair
+from market_data import binance_spot, history_bounds, load_closes
+from selected_pairs import construct_selected_pairs
+
+
+def random_pairs(symbols):
+    size = len(symbols)
+    for index in sample(range(size * (size - 1)), size):
+        first, second = divmod(index, size - 1)
+        if second >= first:
+            second += 1
+        yield symbols[first], symbols[second]
+
+
+def scan_pairs(exchange, mode, timeframe, history_bars, adf_bars):
+    markets = exchange.load_markets()
+    symbols = [symbol for symbol, market in markets.items() if market["spot"] and market["active"]]
+    if mode == "selected":
+        symbols = construct_selected_pairs(symbols)
+    if len(symbols) < 2:
+        raise ValueError("the scan needs at least two active spot instruments")
+    bounds = history_bounds(exchange, timeframe, history_bars)
+    pairs = random_pairs(symbols) if mode == "random" else permutations(symbols, 2)
+
+    @cache
+    def closes(symbol):
+        return load_closes(exchange, symbol, timeframe, bounds)
+
+    for first, second in pairs:
+        try:
+            analysis = analyze_pair(closes(first), closes(second), adf_bars=adf_bars)
+        except ValueError as error:
+            print(f"Skipped {first} + {second}: {error}", file=sys.stderr)
+            continue
+        result = analysis.signal
+        yield {
+            "Sec1": first,
+            "Sec2": second,
+            "Candle open (UTC)": analysis.timestamp.isoformat(),
+            "Aligned closes": len(analysis.data),
+            "ADF score": analysis.adf_score if isfinite(analysis.adf_score) else None,
+            "Cointegration": result["Cointegration"],
+            "Std crossed": result["Std crossed"],
+            "Std2 crossed": result["Std2 crossed"],
+            "Signal Now": result["Signal"],
+        }
+
+
+def write_scores(rows, output):
+    rows = iter(rows)
+    first = next(rows, None)
+    if first is None:
+        raise ValueError("no pairs had enough usable data")
+
+    stream = NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="", dir=output.parent, delete=False
+    )
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            writer = csv.DictWriter(stream, fieldnames=list(first))
+            writer.writeheader()
+            for count, row in enumerate(chain((first,), rows), start=1):
+                writer.writerow(row)
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return count
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Scan Binance spot pairs and write results to CSV.")
+    parser.add_argument("--mode", choices=["selected", "random", "all"], default="selected")
+    parser.add_argument("--timeframe", default=DEFAULT_TIMEFRAME)
+    parser.add_argument("--history-bars", type=int, default=DEFAULT_HISTORY_BARS)
+    parser.add_argument("--adf-bars", type=int, help="ADF window (defaults to --history-bars)")
+    parser.add_argument("--output", type=Path, default=Path("scoring_table.csv"))
+    args = parser.parse_args(argv)
+    adf_bars = args.history_bars if args.adf_bars is None else args.adf_bars
+    if args.history_bars < DEFAULT_SPREAD_MA:
+        parser.error(f"--history-bars must be at least {DEFAULT_SPREAD_MA}")
+    if not 4 <= adf_bars <= args.history_bars:
+        parser.error("--adf-bars must be between 4 and --history-bars")
+    try:
+        rows = scan_pairs(binance_spot(), args.mode, args.timeframe, args.history_bars, adf_bars)
+        count = write_scores(rows, args.output)
+    except (ccxt.BaseError, OSError, ValueError) as error:
+        parser.exit(1, f"Scan failed: {error}\n")
+    print(f"Saved {count} pairs to {args.output}")
+
+
+if __name__ == "__main__":
+    main()

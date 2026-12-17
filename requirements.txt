@@ -1,0 +1,5 @@
+ccxt>=4.5,<5
+numpy>=2.2,<3
+pandas>=2.2.3,<4
+plotly>=6,<7
+statsmodels>=0.15,<0.16
